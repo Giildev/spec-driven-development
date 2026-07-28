@@ -1,0 +1,65 @@
+# Decisions Log — Reservation System (example domain)
+
+Record of technical decisions already made. Read this before proposing a library or architecture
+change. Decisions here are **not** open for debate unless the team explicitly reopens one.
+
+> **ORDER — newest first.** Always add a new entry at the TOP, directly under this header. Never
+> append at the bottom — this lets any reader, human or agent, see the latest decisions first
+> without scrolling the whole file.
+
+---
+
+## 2026-06-14 | Double-booking check moved inside the write transaction
+
+QA found that two rapid confirm requests for the same last-available slot could both succeed —
+the availability check was a separate read before the write, so both requests read "available"
+before either had written anything.
+
+**Ruling:** availability is now re-checked *inside* the same transaction that writes the
+reservation (see `.ai/architecture.md`), not before it as a separate step. If capacity would be
+exceeded, the transaction aborts and the API returns `SLOT_UNAVAILABLE`. This is now a documented
+rule, not just a bug fix — any new transition function that creates or confirms a reservation must
+follow the same pattern.
+
+Tests added for the concurrent-request case specifically; a single sequential test would not have
+caught this.
+
+---
+
+## 2026-06-02 | Cancelling after check-in is rejected, not silently ignored
+
+Support reported a client cancelling a reservation that had already been checked in — the UI let it
+through and the reservation just sat in an inconsistent state (`CANCELLED` with a `checkedInAt`
+timestamp still set).
+
+**Ruling:** `COMPLETED` and `CANCELLED` are terminal states. The transition function now rejects any
+cancel attempt on a reservation that already has a `checkedInAt` set, returning `INVALID_TRANSITION`
+with a clear message, instead of silently allowing an inconsistent write. The UI cancel button is
+now conditionally rendered based on status, but the server-side rejection is the real guarantee —
+the UI check is a courtesy, not the security boundary.
+
+---
+
+## 2026-05-20 | Reactivating a cancelled reservation creates a new one, it never un-cancels the old one
+
+A feature request came in asking to "undo" an accidental cancellation. The tempting fix was adding
+an `UNCANCEL` transition.
+
+**Ruling:** rejected. `CANCELLED` stays terminal. "Undo" is implemented as creating a **new**
+reservation pre-filled from the old one's details, subject to the normal availability check like any
+other new reservation. Reasoning: allowing a terminal state to un-terminate breaks the audit
+guarantee that "a reservation that shows as cancelled was actually cancelled at that timestamp" —
+which matters for capacity reporting and for any downstream system (billing, notifications) that
+already reacted to the cancellation event.
+
+---
+
+## 2026-05-08 | API errors return stable string codes, not just HTTP status
+
+Frontend was branching on HTTP status codes and error message text, which broke every time a message
+was reworded for clarity.
+
+**Ruling:** every error response now includes a stable `error.code` string (`SLOT_UNAVAILABLE`,
+`RESERVATION_NOT_FOUND`, `FORBIDDEN_NOT_OWNER`, `INVALID_TRANSITION`) in addition to the HTTP status.
+Frontend branches on the code; the message is display-only and free to change wording without
+breaking anything.
